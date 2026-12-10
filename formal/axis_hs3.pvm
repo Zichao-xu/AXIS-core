@@ -1,0 +1,191 @@
+(* AXIS handshake candidate "C" (KEM first, stateless responder): minimal ProVerif model.
+     msg1 I->R: tag1, sidi, EK                      (ephemeral ML-KEM-768 public key only)
+     msg2 R->I: tag2, sidr, sidi, ER, CT, biscuit   (responder state sealed in the biscuit)
+     msg3 I->R: tag3, sidi, sidr, biscuit, EI, AEAD(static I), auth
+     then the first data from R (or an empty ack) confirms R to I.
+   One chaining key ck absorbs every message and secret (no separate transcript hash): the
+   whole responder state at msg2 is ck, so the biscuit stays small.
+   Variants (cpp): FS, DH_HNDL, DH_BROKEN, KEM_BROKEN, PSK as in axis_hs.pvm, AUTH (authentication
+   queries), NO_SECRECY (skip secrecy queries), plus
+     MINIMAL       drops the second direction (A responder, B initiator) to keep runs short.
+     EARLY_DATA    the initiator sends before the responder confirmed (shows the weak-FS attack)
+     BISCUIT_LEAK  the biscuit key leaks after the sessions (a stolen device before rotation). *)
+
+free c: channel.
+
+type skey.
+const g: bitstring [data].
+fun exp(bitstring, skey): bitstring.
+equation forall x: skey, y: skey; exp(exp(g, x), y) = exp(exp(g, y), x).
+#ifdef DH_BROKEN
+reduc forall x: skey; dlog(exp(g, x)) = x.
+#endif
+
+type ksk.
+fun kpk(ksk): bitstring.
+fun kct(bitstring, bitstring): bitstring.
+fun kss(bitstring, bitstring): bitstring.
+reduc forall sk: ksk, r: bitstring; kdec(sk, kct(kpk(sk), r)) = kss(kpk(sk), r).
+#ifdef KEM_BROKEN
+reduc forall pk: bitstring, r: bitstring; kbreak(kct(pk, r)) = kss(pk, r).
+#endif
+
+fun hash(bitstring, bitstring): bitstring.
+fun mix(bitstring, bitstring): bitstring.  (* new ck = KDF1(ck, x) *)
+fun okey(bitstring, bitstring): bitstring. (* an output key from ck under a label *)
+
+fun aenc(bitstring, bitstring, bitstring): bitstring.
+reduc forall k: bitstring, m: bitstring, ad: bitstring; adec(k, aenc(k, m, ad), ad) = m.
+
+(* the biscuit carries the responder state: ck after msg2 and its ephemeral secret *)
+fun skey2bs(skey): bitstring [data, typeConverter].
+reduc forall x: skey; bs2skey(skey2bs(x)) = x.
+
+const CONSTRUCTION, empty, tag1, tag2, tag3, tagd, keepalive, Lstatic, Lauth, Lir, Lri: bitstring.
+
+free skA, skB: skey [private].
+free skC: skey.
+free bkeyA, bkeyB: bitstring [private]. (* biscuit keys (rotated in practice) *)
+free secretAB, secretBA: bitstring [private].
+#ifdef PSK
+free psk: bitstring [private].
+#else
+const psk: bitstring.
+#endif
+
+table peers(bitstring, bitstring).
+table used(bitstring, bitstring). (* (responder, biscuit) accepted: replay check *)
+
+event InitSent3(bitstring, bitstring, bitstring, bitstring, bitstring).   (* pkI, pkR, sidi, sidr, Tir *)
+event InitComplete(bitstring, bitstring, bitstring, bitstring, bitstring).
+event RespAccept(bitstring, bitstring, bitstring, bitstring, bitstring).
+
+#ifndef NO_SECRECY
+query attacker(secretAB).
+query attacker(secretBA).
+#endif
+#ifdef AUTH
+(* R accepts I only if I really sent that msg3; I completes only if R really accepted.
+   Non-injective: replays are stopped by the biscuit-number window (stateful; tested in
+   tests/test_device.c scenario 12), which the symbolic abstraction does not capture well. *)
+(* Authentication: one query per run (-DQ=1..4): together they do not terminate *)
+#if (!defined(DH_BROKEN) || defined(PSK)) && (!defined(Q) || Q == 1)
+query i: bitstring, j: bitstring, k: bitstring;
+  event(RespAccept(exp(g, skA), exp(g, skB), i, j, k)) ==> event(InitSent3(exp(g, skA), exp(g, skB), i, j, k)).
+#endif
+#if (!defined(DH_BROKEN) || defined(PSK)) && (!defined(Q) || Q == 2)
+query i: bitstring, j: bitstring, k: bitstring;
+  event(InitComplete(exp(g, skA), exp(g, skB), i, j, k)) ==> event(RespAccept(exp(g, skA), exp(g, skB), i, j, k)).
+#endif
+/* with a compromised third party C around: no impersonation of A to B, no unknown key share */
+#if !defined(DH_BROKEN) && (!defined(Q) || Q == 3)
+query pkR: bitstring, i: bitstring, j: bitstring, k: bitstring;
+  event(RespAccept(exp(g, skA), pkR, i, j, k)) ==> event(InitSent3(exp(g, skA), pkR, i, j, k)).
+#endif
+#if !defined(DH_BROKEN) && (!defined(Q) || Q == 4)
+query pkI: bitstring, i: bitstring, j: bitstring, k: bitstring;
+  event(InitComplete(pkI, exp(g, skB), i, j, k)) ==> event(RespAccept(pkI, exp(g, skB), i, j, k)).
+#endif
+#endif
+
+(* Q1/Q3 (responder side) do not terminate with the session key in the events: they agree on
+   identities and both session indices only; key agreement is Q2/Q4, which keep the key. *)
+#if defined(Q) && (Q == 1 || Q == 3)
+#define EVK empty
+#else
+#define EVK Tir
+#endif
+
+let Initiator(skI: skey, pkR: bitstring, honest: bool) =
+  new kskI: ksk; new sidi: bitstring; new eI: skey;
+  let pkI = exp(g, skI) in
+  let EK = kpk(kskI) in
+  let ck1 = mix(hash(CONSTRUCTION, pkR), (tag1, sidi, EK)) in
+  out(c, (tag1, sidi, EK));
+  in(c, (=tag2, sidr: bitstring, =sidi, ER: bitstring, CT: bitstring, bis: bitstring));
+  let ck2 = mix(ck1, (tag2, sidr, sidi, ER, CT)) in
+  let ck3 = mix(ck2, kdec(kskI, CT)) in                     (* ML-KEM secret *)
+  let ck4 = mix(ck3, bis) in
+  let EI = exp(g, eI) in
+  let ck5 = mix(ck4, (tag3, sidi, sidr, EI)) in
+  let ck6 = mix(mix(ck5, exp(ER, eI)), exp(pkR, eI)) in     (* ee, es *)
+  let st = aenc(okey(ck6, Lstatic), pkI, ck6) in
+  let ck7 = mix(ck6, st) in
+  let ck8 = mix(mix(mix(ck7, exp(ER, skI)), exp(pkR, skI)), psk) in   (* se, ss, psk *)
+  let auth = aenc(okey(ck8, Lauth), empty, ck8) in
+  let Tir = okey(ck8, Lir) in let Tri = okey(ck8, Lri) in
+  event InitSent3(pkI, pkR, sidi, sidr, EVK);
+  out(c, (tag3, sidi, sidr, bis, EI, st, auth));
+#ifdef EARLY_DATA
+  (if honest then out(c, aenc(Tir, secretAB, (tagd, sidr)))) |    (* data before R confirmed: weak FS only *)
+#endif
+  (in(c, d: bitstring);
+   if adec(Tri, d, (tagd, sidi)) = keepalive then
+   event InitComplete(pkI, pkR, sidi, sidr, EVK);
+#ifdef EARLY_DATA
+   0
+#else
+   if honest then out(c, aenc(Tir, secretAB, (tagd, sidr)))  (* data only after R confirmed (D005 as implemented) *)
+#endif
+   )
+#ifdef DH_HNDL
+  | (phase 1; out(c, eI))
+#endif
+  .
+
+(* msg1 -> msg2: no identity yet, no state kept *)
+let Responder1(skR: skey, bkey: bitstring) =
+  let pkR = exp(g, skR) in
+  in(c, (=tag1, sidi: bitstring, EK: bitstring));
+  new sidr: bitstring; new eR: skey; new r: bitstring;
+  let ck1 = mix(hash(CONSTRUCTION, pkR), (tag1, sidi, EK)) in
+  let ER = exp(g, eR) in
+  let CT = kct(EK, r) in
+  let ck2 = mix(ck1, (tag2, sidr, sidi, ER, CT)) in
+  let ck3 = mix(ck2, kss(EK, r)) in
+  let bis = aenc(bkey, (ck3, ER, skey2bs(eR)), (sidi, sidr)) in
+  out(c, (tag2, sidr, sidi, ER, CT, bis))
+#ifdef DH_HNDL
+  | (phase 1; out(c, eR))
+#endif
+  .
+
+(* msg3: state comes back in the biscuit *)
+let Responder3(skR: skey, bkey: bitstring, honestI: bitstring) =
+  let pkR = exp(g, skR) in
+  in(c, (=tag3, sidi: bitstring, sidr: bitstring, bis: bitstring, EI: bitstring, st: bitstring, auth: bitstring));
+  let (ck3: bitstring, ER: bitstring, eRb: bitstring) = adec(bkey, bis, (sidi, sidr)) in
+  let eR = bs2skey(eRb) in
+  get used(=pkR, =bis) in 0 else
+  let ck4 = mix(ck3, bis) in
+  let ck5 = mix(ck4, (tag3, sidi, sidr, EI)) in
+  let ck6 = mix(mix(ck5, exp(EI, eR)), exp(EI, skR)) in
+  let pkI = adec(okey(ck6, Lstatic), st, ck6) in
+  get peers(=pkR, =pkI) in
+  let ck7 = mix(ck6, st) in
+  let ck8 = mix(mix(mix(ck7, exp(pkI, eR)), exp(pkI, skR)), psk) in
+  if adec(okey(ck8, Lauth), auth, ck8) = empty then
+  insert used(pkR, bis);
+  let Tir = okey(ck8, Lir) in let Tri = okey(ck8, Lri) in
+  event RespAccept(pkI, pkR, sidi, sidr, EVK);
+  out(c, aenc(Tri, keepalive, (tagd, sidi)));
+  if pkI = honestI then out(c, aenc(Tri, secretBA, (tagd, sidi))).
+
+process
+  let pkA = exp(g, skA) in let pkB = exp(g, skB) in let pkC = exp(g, skC) in
+  out(c, (pkA, pkB));
+  insert peers(pkB, pkA); insert peers(pkB, pkC);
+  insert peers(pkA, pkB); insert peers(pkA, pkC);
+  (
+    (! Initiator(skA, pkB, true)) | (! Initiator(skA, pkC, false)) |
+    (! Responder1(skB, bkeyB)) | (! Responder3(skB, bkeyB, pkA))
+#ifndef MINIMAL
+  | (! Initiator(skB, pkA, false)) | (! Responder1(skA, bkeyA)) | (! Responder3(skA, bkeyA, pkB))
+#endif
+#if defined(FS) || defined(DH_HNDL)
+  | (phase 1; out(c, (skA, skB)))
+#endif
+#ifdef BISCUIT_LEAK
+  | (phase 1; out(c, (bkeyA, bkeyB)))
+#endif
+  )
